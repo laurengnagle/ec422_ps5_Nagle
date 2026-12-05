@@ -245,3 +245,80 @@ race_both
 # indicators each carry a little information about next month's change in
 # unemployment, and no single predictor dominates. That is the setting where
 # ridge works well, which is why it beat the AR(1) there.
+
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,
+            Temp = max(Temperature),
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),
+         Lag1 = lag(Peak, 1),
+         Lag7 = lag(Peak, 7),
+         TempLag1 = lag(Temp, 1)) |>
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+ggplot(elec, aes(Temp, Peak)) +
+  geom_point(alpha = 0.4) +
+  labs(title = "Daily Peak Electricity Demand vs. Maximum Temperature, Victoria",
+       x = "Daily maximum temperature (°C)",
+       y = "Peak half-hourly demand (GW)") +
+  theme_minimal()
+
+# 3.1b
+# The relationship between peak demand and the daily maximum temperature is
+# U-shaped (nonlinear). On cool days (maximum temperatures of 10-15°C), peak
+# demand is relatively high, around 6-7 GW. Peak demand is lowest on mild
+# days, around 20-25°C, where it is often 4.5-5.5 GW. Above about 25°C, peak
+# demand rises steeply, reaching about 9 GW on the hottest days (above 40°C).
+# The rise on the hot side is much steeper than on the cold side, and the
+# points are also more spread out.
+#
+# The shape comes from how people use energy to heat and cool buildings. On
+# cold days, households and businesses use electric heating, which raises
+# demand. On mild days, little heating or cooling is needed, so demand is at
+# its lowest. On hot days, air conditioners run at the same time across the
+# state, especially in the late afternoon, which creates very high peaks.
+# Melbourne's winter days are rarely very cold, while its summer heat waves
+# can be extreme, so the cooling side of the U is much steeper than the
+# heating side.
+
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+saveRDS(xgb_grid, "results/xgb_grid.rds")
+
+# 3.2
+# The code tries 3 x 2 x 2 = 12 combinations of tuning parameters (tree
+# depth of 2, 4, or 6; learning rate of 0.05 or 0.3; and 100 or 500 rounds).
+# The chosen combination is a depth of 2, a learning rate of 0.3, and 100
+# rounds, which gives a validation RMSE of 0.315 GW for 2013.
+#
+# Shallow trees do better than deep ones. The three best combinations all use
+# trees of depth 2 or 4, and all four combinations with depth 6 are among the
+# worst, with validation RMSEs of 0.363-0.369. Averaged over the other
+# settings, the validation RMSE rises from about 0.336 at depth 2 to 0.348 at
+# depth 4 and 0.367 at depth 6. With only one year (366 days) of training
+# data and five features, deeper trees have enough splits to fit noise in
+# 2012 that does not carry over to 2013, so they overfit.
+#
+# The learning rate and the number of rounds also work together. A low
+# learning rate with only 100 rounds (depth 2, 0.05, 100) does poorly
+# (0.365) because the model takes too few small steps and underfits, while
+# the same learning rate with 500 rounds (0.320) does almost as well as the
+# best combination. These results are based on a single validation year,
+# so the ranking of the close combinations may not be very reliable.
+
