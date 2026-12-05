@@ -147,3 +147,101 @@ saveRDS(list(e_ar = e_ar, e_ridge = e_ridge, e_lasso = e_lasso,
 # change in unemployment, and selecting a small number of predictors (lasso)
 # works better here than keeping all of them with shrunken parameters (ridge).
 
+forecast::dm.test(e_ar, e_lasso, h = 1, power = 2)
+
+# 2.4b
+# The Diebold-Mariano test with squared error loss gives DM = 3.80 with a
+# p-value of 0.0002. We reject the null hypothesis that the AR(1) and the
+# lasso are equally accurate at any conventional significance level. The
+# test statistic compares the squared errors of the AR(1) with those of the
+# lasso, so the positive statistic means the AR(1) has larger squared errors
+# on average. The lasso's improvement in forecast accuracy over the AR(1) is
+# therefore statistically significant, not just a result of chance in this
+# test sample.
+
+tibble(date = fm_u$date[origins], n_kept = n_kept) |>
+  ggplot(aes(date, n_kept)) +
+  geom_line() +
+  labs(title = "Number of Series Kept by the Lasso, 1990-2019",
+       x = "Forecast origin", y = "Series kept") +
+  theme_minimal()
+range(n_kept)
+
+# 2.4c
+# The number of series the lasso keeps changes over time, ranging from 15 to
+# 24. It keeps about 18-20 series through most of the 1990s, rises to as many
+# as 24 in the late 1990s, falls back to about 18 in the early 2000s, and
+# drifts down to 15-17 after the 2008 recession. The count also jumps up and
+# down from one month to the next, even though each training sample adds only
+# one new observation. This shows that the lasso's choice of predictors is
+# not very stable. Many of the FRED-MD series are highly correlated (for
+# example, the different employment series), and small changes in the data
+# can cause the lasso to swap one correlated predictor for another or to drop
+# a predictor that is near the cutoff. This plot also understates the
+# instability, because it only shows how many series are kept, not which
+# ones: the set of selected series can change even when the count stays the
+# same. The lasso is therefore useful for forecasting, but its selected
+# variables should not be interpreted as the "true" drivers of unemployment.
+
+penalized_race <- function(target) {
+  d <- fm |> mutate(y_next = lead(.data[[target]])) |> filter(!is.na(y_next))
+  X <- d |> select(-date, -y_next) |> as.matrix()
+  y <- d$y_next
+  own <- X[, target]
+  train <- d$date < as.Date("1979-12-01")
+  val   <- d$date >= as.Date("1979-12-01") & d$date < as.Date("1989-12-01")
+  lam <- c(ridge = 0, lasso = 1) |>
+    map_dbl(function(a) {
+      f <- glmnet(X[train, ], y[train], alpha = a, lambda = grid)
+      grid[which.min(colMeans((y[val] - predict(f, X[val, ]))^2))]
+    })
+  origins <- which(d$date >= as.Date("1989-12-01"))
+  e_ar <- e_ridge <- e_lasso <- numeric(length(origins))
+  for (j in seq_along(origins)) {
+    T <- origins[j]
+    tr <- 1:(T - 1)
+    e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+    f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+    f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+    e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam["ridge"])
+    e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam["lasso"])
+  }
+  tibble(target,
+         RMSE_AR = sqrt(mean(e_ar^2)),
+         RMSE_ridge = sqrt(mean(e_ridge^2)),
+         RMSE_lasso = sqrt(mean(e_lasso^2)))
+}
+race_unrate <- penalized_race("UNRATE")
+race_houst <- penalized_race("HOUST")
+race_both <- bind_rows(race_unrate, race_houst)
+saveRDS(race_both, "results/part2_race_both.rds")
+race_both
+
+# 2.5
+#   target  RMSE_AR  RMSE_ridge  RMSE_lasso
+#   UNRATE  0.152    0.144       0.136
+#   HOUST   0.0765   0.102       0.0761
+#
+# For housing starts, the lasso and the AR(1) forecast about equally well
+# (RMSE of 0.0761 vs. 0.0765), while ridge regression does much worse, with
+# an RMSE about 33% higher than the AR(1). This is the opposite of the
+# unemployment results, where ridge beat the AR(1).
+#
+# The difference comes from whether the problem is sparse or dense. Housing
+# starts enter FRED-MD as a log level and are very persistent, so this
+# month's value is by far the best predictor of next month's value. The best
+# forecasting model puts a parameter close to 1 on that one predictor and
+# close to 0 on the rest, which makes this a sparse problem. The AR(1) is
+# exactly this kind of model. The lasso can also produce it, because it
+# can keep the parameter on housing starts large while setting most other
+# parameters to exactly zero. Ridge cannot do this. It shrinks every
+# parameter toward zero, including the parameter on this month's housing
+# starts, and it spreads weight across the many correlated housing series
+# (regional starts and permits) instead of putting it on the one that
+# matters. Shrinking the key parameter pulls the forecasts toward the mean,
+# which is costly for a series this persistent.
+#
+# Unemployment changes are closer to a dense problem. Many labor market
+# indicators each carry a little information about next month's change in
+# unemployment, and no single predictor dominates. That is the setting where
+# ridge works well, which is why it beat the AR(1) there.
