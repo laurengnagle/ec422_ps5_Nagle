@@ -73,3 +73,77 @@ c(lasso = lam_lasso, ridge = lam_ridge)
 # The best forecasts come from an intermediate lambda that balances these two
 # problems, which is the bias-variance tradeoff.
                                             
+first <- fm_u$date < as.Date("1989-12-01")
+b <- coef(glmnet(X[first, ], y[first], alpha = 1, lambda = grid), s = lam_lasso)
+kept <- tibble(series = rownames(b), beta = b[, 1]) |>
+  filter(series != "(Intercept)", beta != 0) |>
+  arrange(desc(abs(beta)))
+kept
+nrow(kept)
+"UNRATE" %in% kept$series
+
+# 2.3
+# The lasso keeps 19 of the 121 series. The five with the largest parameters
+# (in absolute value) are:
+#   USTPU (employment in trade, transportation & utilities; tcode 5, log growth): -0.096
+#   NDMANEMP (employment in nondurable goods manufacturing; tcode 5, log growth): -0.049
+#   IPMAT (industrial production: materials; tcode 5, log growth): -0.028
+#   HOUSTW (housing starts in the West; tcode 4, log level): -0.024
+#   CUSR0000SAS (CPI: services; tcode 6, change in inflation): +0.022
+# The first four signs make economic sense. Faster growth in employment and
+# industrial production this month, and more housing starts, signal a
+# strengthening economy, so unemployment should fall next month (a negative
+# parameter). The positive parameter on the change in services inflation is
+# harder to explain. It may reflect the 1970s and early 1980s, when rising
+# inflation came with rising unemployment (stagflation) and the Fed raised
+# rates sharply to fight inflation. It could also be a spurious relationship
+# that the lasso picked up in this sample. UNRATE itself is not among the
+# series kept. Its information is largely captured by the employment growth
+# series, which are highly correlated with it, and when predictors are
+# correlated the lasso tends to keep one and drop the others. One caveat is
+# that the parameters are in each series' original units, so their sizes are
+# not directly comparable. For example, HOUSTW is a log level while the
+# others are growth rates.
+
+origins <- which(fm_u$date >= as.Date("1989-12-01"))
+own <- X[, "UNRATE"]
+e_ar <- e_ridge <- e_lasso <- n_kept <- numeric(length(origins))
+for (j in seq_along(origins)) {
+  T <- origins[j]
+  tr <- 1:(T - 1)
+  e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+  f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+  f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+  e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam_ridge)
+  e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam_lasso)
+  n_kept[j] <- sum(coef(f_l, s = lam_lasso)[-1] != 0)
+}
+unrate_results <- tibble(
+  Model = c("AR(1)", "Ridge", "Lasso"),
+  RMSE = sqrt(c(mean(e_ar^2), mean(e_ridge^2), mean(e_lasso^2))),
+  MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso))))
+unrate_results
+length(origins)
+saveRDS(list(e_ar = e_ar, e_ridge = e_ridge, e_lasso = e_lasso,
+             n_kept = n_kept, dates = fm_u$date[origins],
+             unrate_results = unrate_results),
+        "results/part2_race.rds")
+
+(unrate_results$RMSE[1] - unrate_results$RMSE[3]) / unrate_results$RMSE[1] * 100
+
+# 2.4a
+# The horse race contains 360 forecasts, one for each month from January 1990
+# to December 2019.
+#
+#   Model   RMSE   MAE
+#   AR(1)   0.152  0.116
+#   Ridge   0.144  0.111
+#   Lasso   0.136  0.107
+#
+# The lasso forecasts best, with the lowest RMSE and the lowest MAE. It
+# reduces the RMSE by about 11% relative to the AR(1). Ridge regression
+# also beats the AR(1), but by less (about 5%). Using information from the
+# full set of FRED-MD predictors improves on a model that uses only the past
+# change in unemployment, and selecting a small number of predictors (lasso)
+# works better here than keeping all of them with shrunken parameters (ridge).
+
