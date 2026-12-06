@@ -353,37 +353,6 @@ elec_accuracy <- function(fc) {
 saveRDS(elec_fc, "results/elec_fc.rds")
 elec_accuracy(elec_fc)
 
-test_dates <- elec$Date[year(elec$Date) == 2014]
-refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
-elec_fc <- NULL
-for (k in seq_along(refit_dates)) {
-  start <- refit_dates[k]
-  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
-  train <- filter(elec, Date < start)
-  test <- filter(elec, Date >= start, Date <= end)
-  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
-  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
-  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
-  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
-  elec_fc <- bind_rows(elec_fc, tibble(
-    Date = test$Date, Actual = test$Peak,
-    srw = test$Lag7,
-    linear = predict(m_lin, test),
-    quadratic = predict(m_quad, test),
-    forest = predict(m_rf, test)$predictions,
-    boosting = predict(m_xgb, test[features])))
-}
-elec_accuracy <- function(fc) {
-  fc |>
-    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
-    group_by(Model) |>
-    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
-              MAE = mean(abs(Actual - Forecast))) |>
-    arrange(RMSE)
-}
-saveRDS(elec_fc, "results/elec_fc.rds")
-elec_accuracy(elec_fc)
-
 # 3.3a
 #   Model       RMSE   MAE
 #   Boosting    0.318  0.217
