@@ -353,4 +353,314 @@ elec_accuracy <- function(fc) {
 saveRDS(elec_fc, "results/elec_fc.rds")
 elec_accuracy(elec_fc)
 
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+saveRDS(elec_fc, "results/elec_fc.rds")
+elec_accuracy(elec_fc)
+
+# 3.3a
+#   Model       RMSE   MAE
+#   Boosting    0.318  0.217
+#   Quadratic   0.337  0.226
+#   Forest      0.339  0.226
+#   Linear      0.489  0.336
+#   SRW         0.862  0.497
+#
+# Ranking by RMSE: (1) boosting, (2) regression with temperature squared,
+# (3) random forest, (4) regression linear in temperature, (5) seasonal
+# random walk. Boosting has both the lowest RMSE and the lowest MAE, about
+# 6% lower RMSE than the quadratic regression. The quadratic regression and
+# the forest are nearly tied. The linear regression does much worse, because
+# it cannot capture the U-shaped relationship between temperature and demand,
+# and the seasonal random walk is by far the worst.
+#
+# For total daily demand from in class, the regression with temperature squared
+# forecast best (RMSE 7.90), with boosting a close second (8.07) and the
+# forest a more distant third (9.67). For peak demand the top two switch
+# places, and the forest closes most of its gap with the quadratic
+# regression. One explanation is that peak demand depends more on
+# nonlinearities and interactions (for example, how temperature affects demand
+# differently on weekdays and weekends) that a single quadratic term in
+# temperature does not capture but trees can. The overall pattern is the
+# same in both cases where models that allow a nonlinear effect of temperature
+# do far better than the linear regression and the seasonal random walk.
+# The comparison is not exact, because in class the models were re-estimated
+# every day and boosting used different tuning parameters, while here they
+# are re-estimated every 28 days with parameters chosen in 3.2.
+
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |>
+  filter(Actual > max(elec$Peak[year(elec$Date) <= 2013])) |>
+  select(Date, Actual, quadratic, forest, boosting)
+
+# 3.3b
+# The largest peak in the 2012-2013 training data is 8.90 GW. In 2014, the
+# peak was higher than this on five days: January 14-17 (a multi-day heat
+# wave) and January 28, with actual peaks between 9.11 and 9.35 GW.
+#
+#   Date        Actual  Quadratic  Forest  Boosting
+#   2014-01-14  9.11    9.72       7.67    8.68
+#   2014-01-15  9.18    10.2       7.91    8.34
+#   2014-01-16  9.35    10.9       7.89    8.37
+#   2014-01-17  9.28    10.9       7.85    8.19
+#   2014-01-28  9.22    9.22       8.08    8.52
+#
+# On every one of these days, the forest and boosting forecasts are below the
+# actual peak, and all of their forecasts are below 8.90 GW, the highest peak
+# in the training data. The forest underpredicts by about 1.2-1.5 GW and
+# boosting by about 0.4-1.1 GW. In contrast, the regression with temperature
+# squared forecasts peaks above the training-sample record on all five days.
+# It overpredicts during the January 14-17 heat wave (by up to 1.6 GW) and
+# is almost exactly right on January 28.
+#
+# This happens because trees cannot extrapolate. A tree's forecast is the
+# average of the training observations in the leaf that the new observation
+# falls into, so a forest (an average of trees) can never forecast a value
+# above the largest value in its training data. Boosting adds up many small
+# trees, but in practice its forecasts also stay within the range of the
+# training data. When the temperature is hotter than anything seen in
+# training, the trees put these days in the same leaf as the hottest training
+# days and forecast a similar peak. The quadratic regression has no such
+# limit: its fitted curve keeps rising with temperature, so it can forecast a
+# new record.
+#
+# This matters to a grid operator because the days with record demand are
+# exactly the days when the grid is most at risk. Underpredicting the peak
+# by 1-1.5 GW on these days means the operator may not have enough
+# generating capacity standing by, which can lead to blackouts. Overpredicting
+# the peak is much less costly, since it only means keeping some extra
+# capacity ready. So even though boosting has the lowest RMSE over the whole
+# year, the quadratic regression may be the safer model for planning
+# capacity, and RMSE averaged over all days hides how the models perform on
+# the days that matter most.
+
+features2 <- c(features, "TempLag1")
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+saveRDS(elec_fc2, "results/elec_fc2.rds")
+elec_accuracy(elec_fc2)
+
+# all seven models in one table, for comparison
+elec_accuracy(left_join(elec_fc, elec_fc2, by = c("Date", "Actual")))
+
+# 3.4
+#   Model                RMSE   MAE
+#   quadratic_templag    0.272  0.191
+#   boosting_templag     0.300  0.206
+#   boosting             0.318  0.217
+#   quadratic            0.337  0.226
+#   forest               0.339  0.226
+#   linear               0.489  0.336
+#   srw                  0.862  0.497
+#
+# Adding yesterday's maximum temperature helps both models, but it helps the
+# regression much more. The RMSE of the regression with temperature squared
+# falls from 0.337 to 0.272, a reduction of about 19%. The RMSE of boosting
+# falls from 0.318 to 0.300, a reduction of about 6%. The regression with
+# temperature squared and yesterday's temperature (and its square) is now
+# the best model overall, with both the lowest RMSE and the lowest MAE, and
+# it beats boosting with the same feature by about 9%.
+#
+# This shows that building better features can matter more than choosing a
+# fancier model. Switching from the quadratic regression to boosting (with
+# the same features) lowered the RMSE by only 0.019 GW, while adding one
+# well-motivated feature to the simple regression lowered it by 0.065 GW,
+# more than three times as much. The new feature works because it reflects
+# a real mechanism. During a heat wave, buildings heat up over several days,
+# so demand on a hot day depends on how hot yesterday was. Thinking carefully
+# about what drives the variable being forecast can improve forecasts more
+# than adding model flexibility, and a simple model with good features can
+# beat a machine learning model with weaker ones.       
+
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+head(rec_raw)
+range(rec_raw$date)
+
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,
+           dunemp = UNRATE - lag(UNRATE, 3),
+           rec_h = lead(USREC, h)) |>
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+nrow(rec_fc_3)
+nrow(rec_fc_12)
+
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+
+# 4.3a
+# h = 3:  logit_unemp 0.0819/0.884, logit_both 0.0853/0.823,
+#         forest 0.0917/0.823, bench 0.0965/0.558, logit_term 0.0982/0.554
+# h = 12: logit_term 0.0843/0.815, logit_both 0.0861/0.790,
+#         bench 0.0924/0.565, forest 0.0937/0.757, logit_unemp 0.0938/0.600
+# (Brier / AUC)
+#
+# The unemployment change is the best predictor at h = 3, and the term
+# spread is the best at h = 12, with the lowest Brier score and highest AUC
+# in each case. Neither beats the benchmark's Brier score at both horizons.
+# The term spread loses to it at h = 3, and the unemployment change loses
+# to it at h = 12.
+#
+# Unemployment starts rising as a recession begins, so it signals recessions
+# that are starting now but says little about a year ahead. An inverted
+# yield curve reflects tight monetary policy, which affects the economy with
+# a long lag, so it predicts recessions about a year out. By three months
+# before a recession, the Fed has often started cutting rates and the curve
+# has steepened again, so the term spread is less useful at short horizons.
+
+rec_raw |>
+  filter(date >= as.Date("1954-01-01"), date <= as.Date("2024-12-01")) |>
+  mutate(start = USREC == 1 & lag(USREC, default = 0) == 0) |>
+  summarise(recessions = sum(start), recession_months = sum(USREC))
+
+# 4.3b
+# The random forest does worse than the logit with the same two predictors
+# at both horizons (Brier 0.0917 vs. 0.0853 at h = 3, and 0.0937 vs. 0.0861
+# at h = 12). At h = 12 it is even worse than the benchmark.
+# The problem is that there are very few recessions to learn from: only 11
+# between 1954 and 2024 (108 recession months), and only 5 before the first
+# forecast in 1979. Recession months come in clusters, so the forest
+# effectively has a handful of episodes to learn from. A flexible model like
+# a forest fits the details of those few episodes, including noise, and
+# produces probabilities that do not generalize to new recessions. The logit
+# imposes a simple, smooth relationship (a higher term spread or a larger
+# rise in unemployment always moves the probability in the same direction),
+# which is a useful restriction when there is so little data.
+
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+
+# 4.4a
+# The forecast gives little warning. Before each recession it stays around
+# 0.1-0.2, no higher than in normal times. It mostly rises once a recession
+# is already under way and often peaks near the end or after (in 2001 and
+# 2020 it peaks after the recession ended). This is because unemployment
+# only rises once firms start laying off workers.
+# For a policymaker, this signal comes too late to prevent a recession,
+# since policy takes months to affect the economy. It is more useful for
+# confirming quickly that a recession has started than for preventing one.
+
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+
+# 4.4b
+# The ROC curve lies above the 45-degree line, so the forecasts rank
+# recession months above normal months well (AUC 0.884). But they are not
+# well calibrated. When the forecast is below 0.1 (255 months, average
+# 0.069), a recession happened in only 0.4% of months, so these forecasts
+# are too high. Forecasts of 0.1-0.2 are close (0.134 vs. 0.118). Forecasts
+# of 0.2-0.4 are too low. They average 0.278, but 44.7% of these months
+# were recessions. Forecasts above 0.4 are too high since they average 0.609,
+# but only 41.7% were recessions. The top two groups contain only 47 and 24
+# months, so these comparisons are noisy.
+
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+
+# 4.4c
+# TPR = 0.491: in 49.1% of recession months, the forecast was above 25%, so
+# the manufacturer would have cut production in about half of the months
+# when a recession actually came. In the other half, it would have missed
+# the recession and kept production plans too high.
+# FPR = 0.058: in 5.8% of non-recession months, the forecast was above 25%,
+# so the manufacturer would have cut production unnecessarily (a false
+# alarm) in about 1 out of every 17 normal months.
+# If a missed recession is much more costly than a false alarm, the
+# manufacturer should lower the threshold. A lower threshold triggers cuts
+# more often, which catches more recessions (higher TPR) at the cost of
+# more false alarms (higher FPR). That trade is worth making when false
+# alarms are cheap relative to missed recessions.
 
